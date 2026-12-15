@@ -19,16 +19,36 @@ Strategy (chosen by local benchmarks, see STUDY.md):
    a float cube-root candidate (verified by cubing) catches prime
    cubes after Miller-Rabin says composite.  Both are far cheaper
    than Pollard rho on p**2 or p**3.
-4. Pollard-Brent rho for what is left: Brent cycle search, gcd
+4. One Pollard p-1 stage for large composites (n > 2**46), before
+   rho: gcd(2**E - 1, n) with E = lcm(1..1000) embedded as a hex
+   literal.  pow() runs the 1438-bit exponentiation in C (~0.2 ms),
+   and whenever a prime factor p of n has p - 1 dividing E (about
+   one hard semiprime in seven locally) that gcd hands back a proper
+   factor, skipping a Brent search that costs milliseconds.  When it
+   finds nothing (gcd 1 or n) Brent runs as before, so the stage can
+   only waste its own ~0.2 ms, never correctness.
+5. Pollard-Brent rho for what is left: Brent cycle search, gcd
    batched every 128 steps (32 for small n, where overshoot matters),
    polynomial x*x + c with c = 1, 2, ... as deterministic fallback,
    backtracking when a batch gcd collapses to n itself.  No randomness
    anywhere, so repeated runs are byte-identical.
 
+Two bookkeeping details: the squarefree small-factor part isolated
+by the strip is factored by trial division with the primes <= 37
+first (its factors are all <= 20000, so this usually finishes it
+without any Miller-Rabin or rho call; a stripped cofactor has no
+factor <= 20000 and skips trial division entirely), and factor
+results are cached per solve() call, so a square's root, a repeated
+small-factor part, or a cofactor shared between inputs is factored
+once.
+
 I/O contract (from the competition rules): the grader puts one file
 /input/<id>.in in place and expects /output/<id>.out; stdin is closed
-there.  The public sample instead pipes stdin to stdout, so when no
-/input file exists this program falls back to stdin -> stdout.
+there.  The kit's local grader instead hands those directories over
+as MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so both variables are read
+with /input and /output as defaults.  The public sample instead pipes
+stdin to stdout, so when no input file exists this program falls back
+to stdin -> stdout.
 """
 
 import os
@@ -116,6 +136,23 @@ PRIMORIAL = int(
     , 16)
 STRIP_LIMIT = 20000
 STRIP_LIMIT_SQ = STRIP_LIMIT * STRIP_LIMIT
+
+# Primes <= 37, for trial-dividing the small-factor part (see above).
+SMALL_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+
+# lcm(1..1000) (1438 bits), hex, for the Pollard p-1 stage.  Generated
+# once by a sieve script (product of the largest prime powers <= 1000);
+# see STUDY.md.
+P1_EXPONENT = int(
+    "3bfd01c99d32f9bf2d7478a137ab39c4e570e9600c1a386143cf5bee514292077e2ca340a92232423c5b7b0e2427b351"
+    "6a021b0ab4a017e1e72506c07f1cff615d0c48c8de5c25f386cbe1e2813d21eafe9f512ebb987a0b6b33bcfb7c0eb473"
+    "afd46cebed88592f41b76b8621cacb3f191e5f4c38a974fb911d791d690befc93f8efa7bfbffe5f01a2df53aedb7c4e1"
+    "5e8ae3dcd429d22eb375917a5fe24244405b0a514d0da596270aa98ec86085e894c17a00"
+    , 16)
+
+# Per-solve() cache: n -> tuple of its prime factors.  Cleared at the
+# start of every solve(), so it never carries between test cases.
+_FACTOR_CACHE = {}
 
 
 def is_prime(n):
@@ -209,34 +246,71 @@ def brent(n):
         c += 1
 
 
-def factor_into(n, out):
-    """Append the prime factors of n (with multiplicity) to out."""
+def factor_into(n, out, small=False):
+    """Append the prime factors of n (with multiplicity) to out.
+
+    small=True means every prime factor of n is <= STRIP_LIMIT (the
+    squarefree small-factor part isolated by the strip, or a divisor
+    of it): trial division by the primes <= 37 then usually finishes
+    the job, and a remainder below 37**2 is prime.  A stripped
+    cofactor has no factor <= STRIP_LIMIT, so it takes small=False
+    and skips trial division; every divisor of it inherits that.
+    """
     if n == 1:
         return
+    hit = _FACTOR_CACHE.get(n)
+    if hit is not None:
+        out.extend(hit)
+        return
+    start = len(out)
+    if small:
+        for p in SMALL_PRIMES:
+            if p * p > n:
+                out.append(n)
+                _FACTOR_CACHE[n] = tuple(out[start:])
+                return
+            if n % p == 0:
+                out.append(p)
+                factor_into(n // p, out, True)
+                _FACTOR_CACHE[n] = tuple(out[start:])
+                return
     r = isqrt(n)
     if r * r == n:
-        factor_into(r, out)
-        factor_into(r, out)
-        return
-    if is_prime(n):
+        factor_into(r, out, small)
+        factor_into(r, out, small)
+    elif is_prime(n):
         out.append(n)
-        return
-    # Prime cubes: float cube root is within a couple of units at
-    # this size; verify by cubing before trusting it.
-    cr = round(n ** (1 / 3))
-    for cand in (cr - 2, cr - 1, cr, cr + 1, cr + 2):
-        if cand > 1 and cand * cand * cand == n:
-            factor_into(cand, out)
-            factor_into(cand, out)
-            factor_into(cand, out)
-            return
-    d = brent(n)
-    factor_into(d, out)
-    factor_into(n // d, out)
+    else:
+        # Prime cubes: float cube root is within a couple of units at
+        # this size; verify by cubing before trusting it.
+        cr = round(n ** (1 / 3))
+        for cand in (cr - 2, cr - 1, cr, cr + 1, cr + 2):
+            if cand > 1 and cand * cand * cand == n:
+                factor_into(cand, out, small)
+                factor_into(cand, out, small)
+                factor_into(cand, out, small)
+                break
+        else:
+            d = None
+            if not small and n > 1 << 46:
+                # Pollard p-1 stage: if some prime factor p of n has
+                # p - 1 dividing lcm(1..1000), then 2**P1_EXPONENT
+                # is 1 mod p and this gcd is a proper factor.  The
+                # gate keeps the ~0.2 ms pow() away from composites
+                # Brent would finish faster than that anyway.
+                g = gcd(pow(2, P1_EXPONENT, n) - 1, n)
+                if 1 < g < n:
+                    d = g
+            if d is None:
+                d = brent(n)
+            factor_into(d, out, small)
+            factor_into(n // d, out, small)
+    _FACTOR_CACHE[n] = tuple(out[start:])
 
 
 def solve(xs):
     """Return one output line (prime factors, space separated) per x."""
+    _FACTOR_CACHE.clear()
     uniq = list(dict.fromkeys(xs))
     # One batch gcd finds every prime <= STRIP_LIMIT dividing any input.
     prod = 1
@@ -253,7 +327,7 @@ def solve(xs):
                 # g is squarefree; its prime factors are exactly the
                 # small primes dividing x.  Divide out every power.
                 small = []
-                factor_into(g, small)
+                factor_into(g, small, True)
                 for p in small:
                     while x % p == 0:
                         out.append(p)
@@ -271,16 +345,22 @@ def solve(xs):
 
 
 def main():
+    # The server mounts the case at /input and /output (and sets these
+    # variables to those paths); grade-local's process driver points
+    # them at plain directories instead.  Sorted so the choice is
+    # deterministic even if a directory ever held more than one file.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     in_name = None
     try:
-        for name in os.listdir("/input"):
+        for name in sorted(os.listdir(in_dir)):
             if name.endswith(".in"):
                 in_name = name
                 break
     except OSError:
         pass
     if in_name is not None:
-        with open("/input/" + in_name, "rb") as fh:
+        with open(os.path.join(in_dir, in_name), "rb") as fh:
             data = fh.read()
     else:
         data = sys.stdin.buffer.read()
@@ -290,8 +370,8 @@ def main():
     xs = nums[1:1 + nums[0]]
     text = "\n".join(solve(xs)) + "\n"
     if in_name is not None:
-        os.makedirs("/output", exist_ok=True)
-        with open("/output/" + in_name[:-3] + ".out", "w") as fh:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, in_name[:-3] + ".out"), "w") as fh:
             fh.write(text)
     else:
         sys.stdout.write(text)

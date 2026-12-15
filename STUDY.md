@@ -184,3 +184,55 @@ Worst simulated case ~81 ms of work, far under the 0.75 s cap even
 before noting the reference's 0.12-0.22 s per test on the graders.
 Single-number run (largest prime below 2^62) end-to-end subprocess:
 ~34 ms wall including interpreter start on this VM.
+
+## Revision (second build pass)
+
+Three measured changes, plus an I/O fix from re-reading the kit:
+
+- **Pollard p-1 stage before Brent** for composites n > 2^46:
+  gcd(2^E - 1, n) with E = lcm(1..1000) (1438 bits, embedded hex).
+  The earlier ECM/p-1 rejection assumed Python-level loops, but
+  pow() does the exponentiation in C: ~0.23 ms per attempt. On 60
+  hard semiprimes (factors 2^28..2^31, Brent ~12.4 ms each) it found
+  a proper factor 8/60 times; on 60 mid semiprimes (smaller factor
+  2^20..2^28) 10/60. Staged variants (500/1500/3000, 1000/3000,
+  1000/4000) and single stages B = 300..1500 were benchmarked on
+  hard/mid/small-x-large/triple-prime sets; single-stage B = 1000
+  had the best total (832 ms vs 959 ms Brent-only across the four
+  60-case sets), because later stages pay ~0.5 ms on every failure
+  for only a few percent more successes. gcd = n or 1 falls through
+  to Brent unchanged.
+- **Trial division for the small-factor part**: factoring the
+  squarefree g from the strip used to recurse through Miller-Rabin
+  and Brent per distinct small prime. Now that subtree trial-divides
+  by the primes <= 37 first (remainder < 37^2 is prime); a stripped
+  cofactor has no factor <= 20000 and skips trial division entirely,
+  so hard/prime mixes pay nothing. Smooth mix: 5.9 -> 1.1 ms.
+- **Per-solve factor cache**: a square's root, a repeated
+  small-factor part, or a shared cofactor is factored once per
+  solve() call (cleared each call, so nothing carries between test
+  cases). Prime-powers mix: 1.08 -> 0.86 ms.
+- **I/O**: the kit's grade-local process driver hands the case
+  directories over as MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (the
+  server sets them to /input and /output); main() now reads both
+  variables with /input and /output as defaults, and picks the input
+  file in sorted order for determinism. The stdin -> stdout sample
+  fallback is unchanged.
+
+Before/after on the simulated mixes above (median of 5 interleaved
+runs, same inputs, outputs byte-identical), two independently seeded
+mix sets: total 618.8 -> 555.4 ms (-10.2%) and 689.8 -> 638.3 ms
+(-7.5%). Largest gains: smooth -81%, small -36%, prime powers -17
+to -20%, mid/small-x-large/uniform/near-top -3 to -19%; the
+mostly-primes mix was flat to slightly slower (the p-1 stage's
+~0.2 ms is wasted on its few semiprimes when it finds nothing),
+well inside the total gain.
+
+Re-verified after the revision: brute force 2..4999, the named/edge
+set above (Carmichael numbers, 3825123056546413051, 2^62-1, prime
+squares/cubes), 259 randomly constructed products byte-identical to
+the previous version, 128 duplicates, and all four kit public
+examples (ex1-brief, ex2-edges, p1-practice, p2-full) byte-exact via
+both stdin and MAKEFUN_INPUT_DIR/MAKEFUN_OUTPUT_DIR modes. The
+embedded p-1 exponent was checked equal to lcm(1..1000) recomputed
+from scratch.
